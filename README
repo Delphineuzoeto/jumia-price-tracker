@@ -1,0 +1,278 @@
+# Jumia Price & Stock Tracker → Google Sheets
+
+A Python bot that scrapes product price, stock status, and units left from Jumia Nigeria and automatically updates a Google Sheet. Built as a learning project and portfolio piece for freelance scraping work.
+
+---
+
+## What It Does
+
+- Reads product URLs you manually add to a Google Sheet
+- Scrapes each product page for title, price, stock status, and units left
+- Writes the results back into the sheet automatically
+- Timestamps every update so you know when data was last checked
+
+---
+
+## Why This Is Useful
+
+Imagine you're a phone seller and you have 10 competitors also listing the Tecno Spark 40 Pro+ on Jumia. You want to know:
+- Did a competitor drop their price?
+- Did they run out of stock? (If yes, you can push your listing)
+- Did Jumia run a flash sale that changed the price?
+
+Checking this manually every day across 50 products is exhausting. This bot does it automatically and updates a spreadsheet. That's the value.
+
+---
+
+## Project Structure
+
+```
+project/
+├── main.py               # Orchestrator - reads sheet, calls scraper, writes results
+├── retail_on_jumia.py    # Jumia-specific scraper
+├── creds.json            # Google service account credentials (never commit this)
+├── .gitignore            # Make sure creds.json is in here
+└── .venv/                # Virtual environment
+```
+
+---
+
+## Google Sheet Structure
+
+Set up your sheet with these exact column headers in Row 1:
+
+| A | B | C | D | E | F | G |
+|---|---|---|---|---|---|---|
+| product_url | product_title | price | in_stock | units_left | last_checked | error |
+
+- You fill in **column A** manually (paste the Jumia product URL)
+- The bot fills in **columns B through G** automatically
+
+---
+
+## Setup Instructions
+
+### 1. Clone the repo and create a virtual environment
+
+```bash
+git clone https://github.com/yourusername/jumia-price-tracker.git
+cd jumia-price-tracker
+python -m venv .venv
+source .venv/bin/activate
+pip install requests beautifulsoup4 gspread oauth2client
+```
+
+### 2. Set up Google Sheets API
+
+1. Go to [Google Cloud Console](https://console.cloud.google.com/)
+2. Create a new project
+3. Enable the **Google Sheets API** and **Google Drive API**
+4. Go to **IAM & Admin → Service Accounts** → Create a service account
+5. Download the JSON key and save it as `creds.json` in your project folder
+6. Open your Google Sheet → click **Share** → paste the service account email (ends in `iam.gserviceaccount.com`) → set to **Editor**
+
+### 3. Add creds.json to .gitignore
+
+```bash
+echo "creds.json" >> .gitignore
+```
+
+Never commit your credentials to GitHub.
+
+---
+
+## The Scraper (retail_on_jumia.py)
+
+```python
+import requests
+from bs4 import BeautifulSoup
+import re
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+}
+
+def scrape_jumia_gadget(url):
+    try:
+        response = requests.get(url, headers=HEADERS)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, 'html.parser')
+
+        # Product title - only one h1 on the page
+        title_tag = soup.select_one('h1')
+        title = title_tag.get_text(strip=True) if title_tag else 'N/A'
+
+        # Price - search by ₦ symbol instead of class name
+        # This is more robust because Jumia uses utility CSS classes that can change
+        price_tag = soup.find('span', string=lambda text: text and '₦' in text)
+        price = price_tag.get_text(strip=True) if price_tag else 'N/A'
+
+        # Stock - search by text pattern instead of class name
+        stock_tag = soup.find(string=re.compile(r'\d+\s+units?\s+left', re.IGNORECASE))
+        if stock_tag:
+            stock_text = stock_tag.strip()
+            in_stock = True
+            match = re.search(r'(\d+)', stock_text)
+            units_left = int(match.group(1)) if match else None
+        else:
+            stock_text = "in stock"
+            units_left = None
+
+        return title, price, stock_text, in_stock, units_left
+
+    except Exception as e:
+        print(f"Error scraping Jumia: {e}")
+        return None, None, None, None, None
+```
+
+### Key scraping decisions explained
+
+**Why use `soup.find('span', string=lambda text: text and '₦' in text)` for price?**
+
+Jumia uses utility CSS classes like `-fs24 -b -ubpt` for styling. These can change anytime Jumia updates their frontend. Searching for the ₦ symbol in the text is more reliable because it targets the content, not the styling.
+
+**Why use `re.compile(r'\d+\s+units?\s+left')` for stock?**
+
+The number "6 units left" is dynamically generated from Jumia's database — it's not hardcoded. As stock changes the number changes. By matching the pattern `"[number] units left"` we catch it regardless of the number.
+
+**Why search page-wide text instead of targeting a specific tag?**
+
+Jumia renders some elements with JavaScript, which `requests` cannot see — `requests` only gets the raw HTML, not the JavaScript-rendered content. Searching the full text with regex bypasses this limitation for stock info.
+
+---
+
+## The Orchestrator (main.py)
+
+```python
+import gspread
+from oauth2client.service_account import ServiceAccountCredentials
+from retail_on_jumia import scrape_jumia_gadget
+from datetime import datetime
+
+scope = [
+    "https://spreadsheets.google.com/feeds",
+    "https://www.googleapis.com/auth/drive"
+]
+
+creds = ServiceAccountCredentials.from_json_keyfile_name('creds.json', scope)
+client = gspread.authorize(creds)
+sheet = client.open("price-tracker-bot").sheet1
+
+def main():
+    rows = sheet.get_all_records()
+    for idx, row in enumerate(rows, start=2):  # start=2 because row 1 is the header
+        url = row.get('product_url')
+
+        if not url:
+            print(f"No URL found in row {idx}, skipping.")
+            continue
+
+        title, price, stock_text, in_stock, units_left = scrape_jumia_gadget(url)
+
+        sheet.update_cell(idx, 2, title)
+        sheet.update_cell(idx, 3, price)
+        sheet.update_cell(idx, 4, str(in_stock))
+        sheet.update_cell(idx, 5, str(units_left))
+        sheet.update_cell(idx, 6, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        sheet.update_cell(idx, 7, "")
+        print(f"✅ Updated row {idx}: {title} | {price} | {units_left} units left")
+
+if __name__ == "__main__":
+    print(f"Bot started at {datetime.now()}")
+    main()
+    print(f"Bot finished at {datetime.now()}")
+```
+
+---
+
+## How to Run
+
+```bash
+python main.py
+```
+
+The bot will loop through every row in your sheet that has a URL and update all columns automatically.
+
+---
+
+## How to Add a New Product
+
+1. Open your Google Sheet
+2. Paste a Jumia product URL into the next empty row in column A
+3. Run `python main.py`
+4. The bot fills in title, price, stock, units left, and timestamp
+
+---
+
+## Scheduling (Run Automatically)
+
+### On Linux with cron (laptop must be on):
+
+```bash
+crontab -e
+```
+
+Add this line to run every 3 hours:
+```
+0 */3 * * * /home/yourname/project/.venv/bin/python /home/yourname/project/main.py
+```
+
+### Run 24/7 without your laptop (free options):
+
+- **PythonAnywhere** — upload your files, set a scheduled task, runs forever for free
+- **GitHub Actions** — use cron in a workflow file, runs on GitHub's servers
+
+---
+
+## Lessons Learned
+
+**On finding CSS selectors:**
+Never trust someone else's selectors — always inspect yourself using Ctrl+Shift+C in DevTools and click the exact element you want. Websites update their HTML constantly. Even one character difference in a class name breaks everything.
+
+**On `find()` vs `select_one()`:**
+- `soup.find('div', class_='prc')` — element and class are separate arguments
+- `soup.select_one('div.prc')` — accepts CSS selector string
+Never mix them. `soup.find('div.prc')` does not work.
+
+**On return order:**
+If your function returns `(title, price, stock_text, in_stock)`, your unpacking must match exactly:
+```python
+title, price, stock_text, in_stock = scrape_jumia_gadget(url)
+```
+Swapping the order causes silent bugs where variables get wrong values.
+
+**On Google Sheets scope:**
+```python
+# Wrong - too short, causes "No access token in response" error
+scope = ["https://spreadsheets.google.com", "https://www.googleapis.com"]
+
+# Correct
+scope = [
+    "https://spreadsheets.google.com/feeds",
+    "https://www.googleapis.com/auth/drive"
+]
+```
+
+**On sharing the sheet:**
+The service account is like a separate Google account. It has zero access to anything until you explicitly share the sheet with its email address (Editor access).
+
+---
+
+## Possible Extensions
+
+- Scrape the entire Jumia phones & tablets listing page to monitor all products at once
+- Add price change alerts via email or Telegram
+- Track price history over time in a separate sheet
+- Add support for other Nigerian retailers (Konga, Slot, etc.)
+- Deploy to PythonAnywhere for 24/7 monitoring without keeping your laptop on
+
+---
+
+## Tech Stack
+
+- Python 3
+- `requests` — HTTP requests
+- `BeautifulSoup4` — HTML parsing
+- `gspread` — Google Sheets API wrapper
+- `oauth2client` — Google authentication
+- `re` — regex for pattern matching
